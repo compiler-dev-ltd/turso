@@ -4,7 +4,7 @@ use crate::catalog::{pg_type_name, pg_type_oid};
 use crate::error::{not_supported, sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::undefined_function;
 use crate::operators::{engine_type_oid, operand_type_name};
-use crate::procs::{is_resolved, PROCS, UNIMPLEMENTED_SOURCES};
+use crate::procs::{is_resolved, proc_with_oid, UNIMPLEMENTED_SOURCES};
 use crate::resolve::{resolve_function, ArgCoercion, ArgType, PgCatalog, Resolution, ResolveError};
 use turso_core::ast;
 use turso_core::dialect::{ChosenFunction, FunctionChoice, OperandType};
@@ -43,9 +43,7 @@ pub(crate) fn choose(name: &str, arguments: &[OperandType]) -> Result<Option<Fun
         }
         Resolution::Error(error) => return Err(resolve_error(&error)),
     };
-    let row = PROCS
-        .iter()
-        .find(|row| row.oid == call.oid)
+    let row = proc_with_oid(call.oid)
         .expect("PROCS has every row that pg_proc has of a resolved function");
     if UNIMPLEMENTED_SOURCES.contains(&row.source) {
         return Err(not_supported(format!(
