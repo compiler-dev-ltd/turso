@@ -128,5 +128,8 @@ jobs:
         name: coverage-report
         path: coverage/
         retention-days: 14
-'on':
+on:
   workflow_dispatch: null
+  push:
+    branches:
+    - compiler/speed
