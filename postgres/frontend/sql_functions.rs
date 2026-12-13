@@ -16,11 +16,13 @@
 use std::sync::Arc;
 
 use turso_core::ast;
+use turso_core::dialect::OperandType;
 use turso_core::namespace::{NamespaceId, NamespaceRef, Qualifier};
 use turso_core::schema::Schema;
 use turso_core::security::roles::RoleId;
 use turso_core::{
-    walk_expr_mut, Connection, Dialect, FunctionScope, LimboError, WalkControl, MAIN_DB_ID,
+    walk_expr_mut, Connection, Dialect, FunctionScope, LimboError, SqlFunctionLookup, WalkControl,
+    MAIN_DB_ID,
 };
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::sqlstate::{
@@ -39,6 +41,7 @@ use crate::error::{not_supported, sqlstate_error};
 use crate::namespace::acl::{
     check_schema_usage, role_has_namespace_privilege, schema_permission_denied,
 };
+use crate::resolve::{resolve_function, Catalog, PgCatalog, ProcRow, Resolution};
 use crate::schema_state;
 
 /// A function that a user defined in SQL.
@@ -84,21 +87,34 @@ pub(crate) fn resolve_sql_function(
     scope: &FunctionScope<'_>,
     name: &str,
     argument_count: usize,
-) -> turso_core::Result<Option<turso_core::SqlFunction>> {
+    argument_types: Option<&dyn Fn() -> Vec<OperandType>>,
+) -> turso_core::Result<SqlFunctionLookup> {
     let (schema_name, function_name) = split_function_name(name);
-    let Some(function) = find_function(scope, name, argument_count)? else {
-        // The engine matches the names of its functions without regard to
-        // case, and PostgreSQL matches them exactly. No function of tursopg
-        // itself has an uppercase letter in its name, so a name with one
-        // that no user defined names no function.
-        if schema_name.is_some() && function_name.bytes().any(|b| b.is_ascii_uppercase()) {
-            return Err(sqlstate_error(
-                SQLSTATE_UNDEFINED_FUNCTION,
-                format!("no such function: {name}"),
-                None,
-            ));
+    let function = match find_functions(scope, name, argument_count)? {
+        Candidates::None => {
+            // The engine matches the names of its functions without regard to
+            // case, and PostgreSQL matches them exactly. No function of tursopg
+            // itself has an uppercase letter in its name, so a name with one
+            // that no user defined names no function.
+            if schema_name.is_some() && function_name.bytes().any(|b| b.is_ascii_uppercase()) {
+                return Err(sqlstate_error(
+                    SQLSTATE_UNDEFINED_FUNCTION,
+                    format!("no such function: {name}"),
+                    None,
+                ));
+            }
+            return Ok(SqlFunctionLookup::None);
         }
-        return Ok(None);
+        Candidates::One(function) => function,
+        Candidates::WithOtherTypes { functions, refusal } => {
+            let Some(argument_types) = argument_types else {
+                return Ok(SqlFunctionLookup::NeedsArgumentTypes(refusal));
+            };
+            match choose_by_argument_types(scope, function_name, &functions, &argument_types())? {
+                Some(function) => function,
+                None => return Ok(SqlFunctionLookup::NeedsArgumentTypes(refusal)),
+            }
+        }
     };
     let definition = function.definition()?;
     let qualified_name = match schema_name {
@@ -113,11 +129,132 @@ pub(crate) fn resolve_sql_function(
     else {
         unreachable!("the body of function {name} is not a cast to its return type");
     };
-    Ok(Some(turso_core::SqlFunction {
+    Ok(SqlFunctionLookup::Found(turso_core::SqlFunction {
         qualified_name,
         return_type: return_type.clone(),
         body: definition.body.clone(),
     }))
+}
+
+/// The function of `functions` that PostgreSQL chooses for a call of `name`
+/// with arguments of the types `arguments`: the functions are the ones that
+/// the schemas of the search path of `scope` have with that name and number
+/// of arguments, first to last. PostgreSQL's FuncnameGetCandidates collects
+/// the rows of `pg_proc` of the name from pg_catalog and the search path, and
+/// func_get_detail chooses one by the types. None when a type is not known.
+///
+/// FIXME(pg-expression-types): An argument that has no type, such as a column
+/// of a table that is not STRICT, and a parameter whose type `pg_type` has no
+/// row for here, cannot choose a function, so the caller refuses the call.
+/// Typing every value removes this.
+fn choose_by_argument_types<'a>(
+    scope: &FunctionScope<'_>,
+    name: &str,
+    functions: &[&'a Arc<SqlFunction>],
+    arguments: &[OperandType],
+) -> turso_core::Result<Option<&'a Arc<SqlFunction>>> {
+    let mut argument_types = Vec::with_capacity(arguments.len());
+    for (index, argument) in arguments.iter().enumerate() {
+        match crate::function_resolution::argument_type(name, index, argument)? {
+            Some(argument_type) => argument_types.push(argument_type),
+            None => return Ok(None),
+        }
+    }
+    let mut rows = Vec::with_capacity(functions.len());
+    for function in functions {
+        let definition = function.definition()?;
+        let parameter_types: Option<Vec<i64>> = definition
+            .parameters
+            .iter()
+            .map(|parameter| crate::catalog::pg_type_oid(&parameter.type_name))
+            .collect();
+        let (Some(arg_types), Some(result)) = (
+            parameter_types,
+            crate::catalog::pg_type_oid(&definition.return_type),
+        ) else {
+            return Ok(None);
+        };
+        rows.push(FunctionRow {
+            oid: function.oid,
+            namespace: crate::namespace::namespace_oid(function.namespace),
+            arg_types,
+            result,
+        });
+    }
+    let catalog = WithFunctionsOfUsers {
+        name,
+        rows: &rows,
+        search_path: std::iter::once(i64::from(crate::procs::PG_CATALOG))
+            .chain(
+                search_namespaces(scope.search_order.iter().copied())
+                    .into_iter()
+                    .map(crate::namespace::namespace_oid),
+            )
+            .collect(),
+    };
+    match resolve_function(&catalog, name, &argument_types) {
+        Resolution::Resolved(call) => Ok(functions
+            .iter()
+            .copied()
+            .find(|function| function.oid == call.oid)),
+        Resolution::Unsupported(_) => Ok(None),
+        Resolution::Error(error) => Err(crate::function_resolution::resolve_error(&error)),
+    }
+}
+
+/// The row of `pg_proc` of a function that a user defined, as the resolver
+/// reads it.
+struct FunctionRow {
+    oid: i64,
+    namespace: i64,
+    arg_types: Vec<i64>,
+    result: i64,
+}
+
+/// The catalog of PostgreSQL with the rows `rows` of the functions that
+/// users defined with the name `name`, and the search path of a call.
+struct WithFunctionsOfUsers<'a> {
+    name: &'a str,
+    rows: &'a [FunctionRow],
+    search_path: Vec<i64>,
+}
+
+impl Catalog for WithFunctionsOfUsers<'_> {
+    fn pg_type(&self, oid: i64) -> Option<crate::resolve::TypeRow> {
+        PgCatalog.pg_type(oid)
+    }
+
+    fn pg_type_oid(&self, name: &str) -> Option<i64> {
+        PgCatalog.pg_type_oid(name)
+    }
+
+    fn pg_cast(&self, source: i64, target: i64) -> Option<crate::resolve::CastRow> {
+        PgCatalog.pg_cast(source, target)
+    }
+
+    fn pg_proc(&self, name: &str) -> Vec<ProcRow<'_>> {
+        let mut rows = PgCatalog.pg_proc(name);
+        if name == self.name {
+            rows.extend(self.rows.iter().map(|row| ProcRow {
+                oid: row.oid,
+                namespace: row.namespace,
+                kind: 'f',
+                arg_types: &row.arg_types,
+                result: row.result,
+                variadic: 0,
+                default_count: 0,
+            }));
+        }
+        rows
+    }
+
+    fn search_path(&self) -> Vec<i64> {
+        self.search_path.clone()
+    }
+
+    fn format_type_name(&self, oid: i64) -> String {
+        PgCatalog.format_type_name(oid)
+    }
 }
 
 /// A call of a function that a user defined, as PostgreSQL prints it in a
@@ -176,14 +313,27 @@ pub(crate) fn printed_call(
     })
 }
 
-/// The function that a call of `name`, as the translated statement names
-/// it, with `argument_count` arguments calls, or None when no function that
-/// a user defined has that name.
-fn find_function<'a>(
+/// The functions that users defined that a call of `name`, as the translated
+/// statement names it, with `argument_count` arguments can call.
+enum Candidates<'a> {
+    None,
+    /// The first schema that has the name and the number of arguments, when
+    /// the functions of the later schemas have the same parameter types.
+    One(&'a Arc<SqlFunction>),
+    /// The functions of the schemas of the search path, first to last, when
+    /// their parameter types differ: the types of the arguments choose one.
+    /// `refusal` refuses a call whose argument types are not known.
+    WithOtherTypes {
+        functions: Vec<&'a Arc<SqlFunction>>,
+        refusal: LimboError,
+    },
+}
+
+fn find_functions<'a>(
     scope: &'a FunctionScope<'_>,
     name: &str,
     argument_count: usize,
-) -> turso_core::Result<Option<&'a Arc<SqlFunction>>> {
+) -> turso_core::Result<Candidates<'a>> {
     let (schema_name, function_name) = split_function_name(name);
     let namespaces = match schema_name {
         Some(schema_name) => {
@@ -194,32 +344,38 @@ fn find_function<'a>(
         None => search_namespaces(scope.search_order.iter().copied()),
     };
     let Some(state) = schema_state::schema_state(scope.schema) else {
-        return Ok(None);
+        return Ok(Candidates::None);
     };
-    let mut found = namespaces.into_iter().filter_map(|namespace| {
-        state
-            .functions
-            .get(namespace, function_name, argument_count)
-    });
-    let Some(function) = found.next() else {
-        return Ok(None);
+    let functions: Vec<&Arc<SqlFunction>> = namespaces
+        .into_iter()
+        .filter_map(|namespace| {
+            state
+                .functions
+                .get(namespace, function_name, argument_count)
+        })
+        .collect();
+    let Some(function) = functions.first().copied() else {
+        return Ok(Candidates::None);
     };
-    // FIXME(pg-catalog): PostgreSQL chooses among the functions of all schemas of the search path by the types of the arguments (func_get_detail, over pg_proc.proargtypes): with public.f(integer) and s.f(text), `f(1)` calls public.f also when s is first in the search path. tursopg takes the first schema that has the name and the number of arguments. That is the function that PostgreSQL chooses when the functions of the later schemas have the same parameter types. When the types are different the choice can be wrong, so the call is refused. A lookup of the argument types in pg_proc replaces the refusal.
     let types: Vec<String> = function
         .definition()?
         .parameters
         .iter()
         .map(|parameter| parameter.type_name.clone())
         .collect();
-    if let Some(other) = found.find(|other| !other.has_argument_types(&types)) {
-        return Err(not_supported(format!(
-            "a call without a schema of function {function_name}, which the schemas {} and {} \
-             of the search path define with different parameter types,",
-            function.schema_name(scope.schema)?,
-            other.schema_name(scope.schema)?
-        )));
-    }
-    Ok(Some(function))
+    let Some(other) = functions
+        .iter()
+        .find(|other| !other.has_argument_types(&types))
+    else {
+        return Ok(Candidates::One(function));
+    };
+    let refusal = not_supported(format!(
+        "a call without a schema of function {function_name}, which the schemas {} and {} \
+         of the search path define with different parameter types,",
+        function.schema_name(scope.schema)?,
+        other.schema_name(scope.schema)?
+    ));
+    Ok(Candidates::WithOtherTypes { functions, refusal })
 }
 
 /// Fails with `permission denied for schema` when the call that `scope`

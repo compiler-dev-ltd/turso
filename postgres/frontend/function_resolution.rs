@@ -76,7 +76,11 @@ pub(crate) fn choose(name: &str, arguments: &[OperandType]) -> Result<Option<Fun
 /// subquery or a column of a table that is not STRICT, fails here, and an
 /// engine type is read as the PostgreSQL type it most often stands for. Typing
 /// every value removes both.
-fn argument_type(name: &str, index: usize, argument: &OperandType) -> Result<Option<ArgType>> {
+pub(crate) fn argument_type(
+    name: &str,
+    index: usize,
+    argument: &OperandType,
+) -> Result<Option<ArgType>> {
     let (oid, array_dimensions) = match argument {
         OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Null => {
             return Ok(Some(ArgType::Unknown))
@@ -122,7 +126,7 @@ fn cast_type(oid: i64) -> Option<ast::Type> {
     })
 }
 
-fn resolve_error(error: &ResolveError) -> LimboError {
+pub(crate) fn resolve_error(error: &ResolveError) -> LimboError {
     match error.hint() {
         Some(hint) => sqlstate_error_with_hint(error.sqlstate(), error.message(), hint),
         None => sqlstate_error(error.sqlstate(), error.message(), None),

@@ -2244,9 +2244,7 @@ expect {
 }
 
 # PostgreSQL chooses among the functions of the schemas of the search path
-# by the types of the arguments. tursopg takes the first schema that has the
-# name and the number of arguments, which could be the wrong function here.
-@compat-gap "syntax:create-function"
+# by the types of the arguments.
 test call-without-a-schema-of-a-name-that-two-schemas-define-with-other-types {
     CREATE SCHEMA s;
     CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f ' || x $$;
@@ -2257,10 +2255,91 @@ test call-without-a-schema-of-a-name-that-two-schemas-define-with-other-types {
 expect {
     public.f 1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a call without a schema of function f, which the schemas s and public of the search path define with different parameter types, is not supported
+
+test the-types-of-the-arguments-choose-the-function-in-either-order-of-the-search-path {
+    CREATE SCHEMA s;
+    CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f ' || x $$;
+    CREATE FUNCTION s.f(x text) RETURNS text LANGUAGE sql AS $$ SELECT 's.f ' || x $$;
+    SET search_path = s, public;
+    SELECT f(1), f('a'::text), f('b');
+    SET search_path = public, s;
+    SELECT f(1), f('a'::text);
 }
+expect {
+    public.f 1|s.f a|s.f b
+    public.f 1|s.f a
+}
+
+test the-type-of-a-column-or-an-expression-chooses-the-function {
+    CREATE SCHEMA s;
+    CREATE TABLE t (i integer, x text, v varchar(10));
+    INSERT INTO t VALUES (1, 'a', 'b');
+    CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f ' || x $$;
+    CREATE FUNCTION s.f(x text) RETURNS text LANGUAGE sql AS $$ SELECT 's.f ' || x $$;
+    SET search_path = s, public;
+    SELECT f(i), f(x), f(v) FROM t;
+    SELECT f(i + 1), f(x || 'z'), f(lower(x)) FROM t;
+    SELECT f(f(i)) FROM t;
+    SELECT x FROM t WHERE f(i) = 'public.f 1';
+}
+expect {
+    public.f 1|s.f a|s.f b
+    public.f 2|s.f az|s.f a
+    s.f public.f 1
+    a
+}
+
+test the-exact-type-of-an-argument-chooses-between-integer-and-bigint {
+    CREATE SCHEMA s;
+    CREATE TABLE t (i integer, b bigint);
+    INSERT INTO t VALUES (1, 2);
+    CREATE FUNCTION s.k(x integer) RETURNS integer LANGUAGE sql AS $$ SELECT x + 1 $$;
+    CREATE FUNCTION public.k(x bigint) RETURNS bigint LANGUAGE sql AS $$ SELECT x + 100 $$;
+    SET search_path = s, public;
+    SELECT k(1), k(1::bigint), k(i), k(b) FROM t;
+}
+expect {
+    2|101|2|102
+}
+
+test an-argument-that-no-function-of-the-search-path-takes {
+    CREATE SCHEMA s;
+    CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f ' || x $$;
+    CREATE FUNCTION s.f(x text) RETURNS text LANGUAGE sql AS $$ SELECT 's.f ' || x $$;
+    SET search_path = s, public;
+    SELECT f(true);
+}
+@sqlstate 42883
+expect error {
+    function f\(boolean\) does not exist
+}
+
+test a-null-and-a-parameter-choose-the-function-as-an-untyped-literal-does {
+    CREATE SCHEMA s;
+    CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f ' || x $$;
+    CREATE FUNCTION s.f(x text) RETURNS text LANGUAGE sql AS $$ SELECT 's.f ' || x $$;
+    SET search_path = s, public;
+    SELECT f(NULL) IS NULL;
+}
+expect {
+    t
+}
+
+# The body of a function is read before its arguments have types.
+@compat-gap "syntax:create-function"
+test function-body-that-calls-a-name-that-two-schemas-define-with-other-types {
+    CREATE SCHEMA s;
+    CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f ' || x $$;
+    CREATE FUNCTION s.f(x text) RETURNS text LANGUAGE sql AS $$ SELECT 's.f ' || x $$;
+    SET search_path = s, public;
+    CREATE FUNCTION public.w(x int) RETURNS text LANGUAGE sql AS $$ SELECT f(x) || '!' $$;
+    SELECT w(1);
+}
+expect {
+    public.f 1!
+}
+@sqlstate 0A000
+expect @tursopg error {}
 
 test call-with-a-schema-of-a-name-that-two-schemas-define-with-other-types {
     CREATE SCHEMA s;

@@ -1,5 +1,6 @@
 use super::*;
 use crate::alloc::TursoIteratorExt;
+use crate::dialect::SqlFunctionLookup;
 use crate::function::Deterministic;
 use crate::namespace::NamespaceRef;
 use crate::schema::{
@@ -7,6 +8,7 @@ use crate::schema::{
 };
 use crate::translate::catalog::{AggregateClauses, CatalogContext, WrittenCall};
 use crate::translate::expand::{append_table_star, expand_star, CteScope};
+use crate::translate::expr::custom_type_operators::argument_types;
 use crate::translate::expr::walk::for_each_child_mut;
 use crate::translate::plan::{
     alias_or_stored_name, is_schema_table, merge_columns, resolve_unqualified_column_except,
@@ -613,25 +615,88 @@ fn bind_names(
         planning,
         error: None,
         inlined_call: false,
+        call_needs_argument_types: false,
     };
     bind_expr(&mut binding, top_level_expr, scope, resolver)?;
     if binding.inlined_call {
         crate::translate::catalog::check_inlined_depth(top_level_expr)?;
     }
-    if let Some(error) = binding.error {
+    if let Some(error) = binding.error.take() {
         return Err(error);
     }
-    let context = BoundNames {
-        tables: binding.tables.as_deref(),
-        resolver,
-    };
-    resolver
-        .catalog
-        .dialect
-        .typing()
-        .type_expr(top_level_expr, &context)?;
+    type_bound_expr(top_level_expr, binding.tables.as_deref(), resolver)?;
+    if binding.call_needs_argument_types {
+        choose_sql_functions(&mut binding, top_level_expr, scope, resolver)?;
+        crate::translate::catalog::check_inlined_depth(top_level_expr)?;
+        if let Some(error) = binding.error.take() {
+            return Err(error);
+        }
+        type_bound_expr(top_level_expr, binding.tables.as_deref(), resolver)?;
+    }
     read_literal_operands(top_level_expr, binding.tables.as_deref(), resolver)?;
     check_custom_types(top_level_expr, binding.tables.as_deref(), resolver)
+}
+
+fn type_bound_expr(
+    expr: &mut ast::Expr,
+    tables: Option<&TableReferences>,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    let context = BoundNames { tables, resolver };
+    resolver.catalog.dialect.typing().type_expr(expr, &context)
+}
+
+/// Puts the body of an SQL function in place of each call in `expr` that the
+/// types of the arguments choose the function of. A call inside an argument
+/// is done before the call that takes the argument, so each call has
+/// arguments with types.
+fn choose_sql_functions(
+    binding: &mut NameBinding<'_, '_, '_>,
+    expr: &mut Expr,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    for_each_child_mut(expr, &mut |child| {
+        choose_sql_functions(binding, child, scope, resolver)
+    })?;
+    let Expr::FunctionCall {
+        name,
+        distinctness,
+        args,
+        order_by,
+        within_group,
+        filter_over,
+        schema_expr: _,
+    } = &*expr
+    else {
+        return Ok(());
+    };
+    let needs_argument_types = matches!(
+        resolver
+            .catalog
+            .find_sql_function(name.as_str(), args.len(), WrittenCall::ByStatement)?,
+        SqlFunctionLookup::NeedsArgumentTypes(_)
+    );
+    if !needs_argument_types {
+        return Ok(());
+    }
+    let clauses = AggregateClauses::new(distinctness, order_by, within_group, filter_over);
+    let types = argument_types(args, binding.tables.as_deref(), resolver);
+    let body = resolver.catalog.choose_sql_function(
+        name.as_str(),
+        args,
+        clauses,
+        &|| types.clone(),
+        &mut |body| bind_expr(binding, body, scope, resolver).map(|_stopped| ()),
+    )?;
+    let body = body.ok_or_else(|| {
+        LimboError::InternalError(format!(
+            "the types of the arguments choose no SQL function for the call of {name}"
+        ))
+    })?;
+    binding.inlined_call = true;
+    *expr = Expr::Parenthesized(vec![Box::new(body)]);
+    Ok(())
 }
 
 /// What the dialect reads from the engine when it types an expression that
@@ -746,6 +811,19 @@ struct NameBinding<'t, 'p, 'c> {
     error: Option<LimboError>,
     /// Whether a call of an SQL function in the expression was inlined.
     inlined_call: bool,
+    /// Whether the expression has a call of an SQL function that the types
+    /// of the arguments choose.
+    call_needs_argument_types: bool,
+}
+
+/// What [inline_call] did with an expression.
+enum SqlFunctionCall {
+    /// It is not a call of an SQL function, or it is one that stays a call.
+    No,
+    Inlined,
+    /// The types of the arguments choose the function, so the call stays
+    /// until the arguments are bound.
+    NeedsArgumentTypes,
 }
 
 /// Binds the expression `expr` of `scope` as SQLite's sqlite3WalkExpr walks
@@ -770,11 +848,20 @@ fn bind_expr(
         if stopped {
             return Ok(WalkControl::SkipChildren);
         }
-        if inline_call(node, scope, resolver)? {
-            binding.inlined_call = true;
-            // The walk goes on with the children of the node it is at, so it
-            // binds the whole expression.
-            return Ok(WalkControl::Continue);
+        match inline_call(node, scope, resolver)? {
+            SqlFunctionCall::Inlined => {
+                binding.inlined_call = true;
+                // The walk goes on with the children of the node it is at,
+                // so it binds the whole expression.
+                return Ok(WalkControl::Continue);
+            }
+            SqlFunctionCall::NeedsArgumentTypes => {
+                binding.call_needs_argument_types = true;
+                // The walk binds the arguments. choose_sql_functions puts the
+                // function in place of the call once they have their types.
+                return Ok(WalkControl::Continue);
+            }
+            SqlFunctionCall::No => {}
         }
         if matches!(
             node,
@@ -819,7 +906,11 @@ fn bind_expr(
 /// call: a statement that evaluates it inlines the call with the definition
 /// that the function has then. Fails when the expression cannot have such a
 /// call.
-fn inline_call(expr: &mut Expr, scope: &BindScope<'_>, resolver: &Resolver<'_>) -> Result<bool> {
+fn inline_call(
+    expr: &mut Expr,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> Result<SqlFunctionCall> {
     let Expr::FunctionCall {
         name,
         distinctness,
@@ -830,7 +921,7 @@ fn inline_call(expr: &mut Expr, scope: &BindScope<'_>, resolver: &Resolver<'_>) 
         schema_expr: _,
     } = &*expr
     else {
-        return Ok(false);
+        return Ok(SqlFunctionCall::No);
     };
     // ALTER TABLE binds the new column of a table as an expression of the
     // stored schema, so this also checks an expression of that kind.
@@ -843,9 +934,28 @@ fn inline_call(expr: &mut Expr, scope: &BindScope<'_>, resolver: &Resolver<'_>) 
             .refuse_sql_function_call(name.as_str(), args.len(), place)?;
     }
     if scope.stored_schema {
-        return Ok(false);
+        return Ok(SqlFunctionCall::No);
     }
     let clauses = AggregateClauses::new(distinctness, order_by, within_group, filter_over);
+    if clauses.within_group == 0 {
+        match resolver.catalog.find_sql_function(
+            name.as_str(),
+            args.len(),
+            WrittenCall::ByStatement,
+        )? {
+            SqlFunctionLookup::None => return Ok(SqlFunctionCall::No),
+            SqlFunctionLookup::NeedsArgumentTypes(_) => {
+                return Ok(SqlFunctionCall::NeedsArgumentTypes)
+            }
+            SqlFunctionLookup::Found(_) => {}
+        }
+    }
+    // FIXME(pg-catalog): A call that only one SQL function can take is
+    // inlined here, before its arguments have types, so a call with an
+    // argument that the function does not take is not refused. PostgreSQL
+    // chooses the function of every call from the types of its arguments
+    // (ParseFuncOrColumn). choose_sql_functions is to choose these calls
+    // too.
     let Some(inlined) = resolver.catalog.inline_function_call(
         name.as_str(),
         args,
@@ -854,10 +964,10 @@ fn inline_call(expr: &mut Expr, scope: &BindScope<'_>, resolver: &Resolver<'_>) 
         WrittenCall::ByStatement,
     )?
     else {
-        return Ok(false);
+        return Ok(SqlFunctionCall::No);
     };
     *expr = Expr::Parenthesized(vec![Box::new(inlined)]);
-    Ok(true)
+    Ok(SqlFunctionCall::Inlined)
 }
 
 /// Fails when `expr`, a call that the statement writes, calls nextval,

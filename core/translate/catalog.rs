@@ -5,6 +5,7 @@ use crate::ast;
 use rustc_hash::FxHashMap as HashMap;
 
 use crate::alloc::TursoIteratorExt;
+use crate::dialect::SqlFunctionLookup;
 use crate::function::Func;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::Schema;
@@ -434,16 +435,7 @@ impl<'a> CatalogContext<'a> {
         // body reads more than once is a copy with its calls inlined.
         let mut substitutes: Vec<Cow<'_, ast::Expr>> = Vec::with_capacity(args.len());
         for (position, arg) in args.iter().enumerate() {
-            let is_literal = match &**arg {
-                ast::Expr::Literal(_) | ast::Expr::Parameter(_) => true,
-                ast::Expr::Unary(
-                    ast::UnaryOperator::Negative | ast::UnaryOperator::Positive,
-                    operand,
-                ) if matches!(**operand, ast::Expr::Literal(ast::Literal::Numeric(_))) => true,
-                // A dialect can write a literal of its SQL as another
-                // expression, such as a cast.
-                _ => self.dialect.is_constant_that_cannot_fail(arg),
-            };
+            let is_literal = self.is_literal_argument(arg);
             // An argument for a parameter that the body does not read is
             // left out, so it is never compiled: an error in it is not
             // reported, and an aggregate in it does not make the calling
@@ -550,18 +542,135 @@ impl<'a> CatalogContext<'a> {
         ) {
             return Ok(None);
         }
-        let function = self.dialect.resolve_sql_function(
+        // FIXME(pg-catalog): The types of the arguments are not known here,
+        // so a call that they choose the function of is refused. Each caller
+        // is to choose the function as bind_names does, after it has bound
+        // the arguments ([CatalogContext::choose_sql_function]).
+        match self.look_up_sql_function(name, argument_count, None, usage_role)? {
+            SqlFunctionLookup::None => Ok(None),
+            SqlFunctionLookup::Found(function) => Ok(Some(function)),
+            SqlFunctionLookup::NeedsArgumentTypes(refusal) => Err(refusal),
+        }
+    }
+
+    /// What a call of `name` with `argument_count` arguments finds, before
+    /// the types of the arguments are known. `written` says who wrote the
+    /// call.
+    pub(crate) fn find_sql_function(
+        &self,
+        name: &str,
+        argument_count: usize,
+        written: WrittenCall,
+    ) -> Result<SqlFunctionLookup> {
+        let usage_role = match written {
+            WrittenCall::ByStatement => self.lookup_usage_role(),
+            WrittenCall::InDefinition => None,
+        };
+        self.look_up_sql_function(name, argument_count, None, usage_role)
+    }
+
+    /// The expression that the engine compiles in place of a call of the
+    /// SQL function `name` with the bound arguments `args`, whose types
+    /// `argument_types` gives. None when the call is not of an SQL function.
+    /// `bind_body` binds the body of the function before the arguments take
+    /// the place of its parameters, so each argument is bound only once.
+    pub(crate) fn choose_sql_function(
+        &self,
+        name: &str,
+        args: &[Box<ast::Expr>],
+        clauses: AggregateClauses,
+        argument_types: &dyn Fn() -> Vec<crate::dialect::OperandType>,
+        bind_body: &mut dyn FnMut(&mut ast::Expr) -> Result<()>,
+    ) -> Result<Option<ast::Expr>> {
+        let usage_role = self.lookup_usage_role();
+        let function =
+            match self.look_up_sql_function(name, args.len(), Some(argument_types), usage_role)? {
+                SqlFunctionLookup::None => return Ok(None),
+                SqlFunctionLookup::Found(function) => function,
+                SqlFunctionLookup::NeedsArgumentTypes(refusal) => return Err(refusal),
+            };
+        clauses.check_scalar_function(name)?;
+        check_sql_function_body(name, &function.body, &*self.dialect, self.symbol_table)?;
+        let mut added = 0;
+        let mut body = function.body;
+        count_added_expressions(&mut added, expression_count(&body)?, name)?;
+        self.inline_function_calls_in(&mut body, name, 1, &mut added)?;
+        let uses = parameter_uses(&body, args.len())?;
+        bind_body(&mut body)?;
+        for (position, arg) in args.iter().enumerate() {
+            if uses[position] == 0 && !self.is_literal_argument(arg) {
+                return Err(LimboError::NotSupported(format!(
+                    "an argument of function {name} that is not a literal for parameter {}, \
+                     which its body does not read is not supported",
+                    position + 1
+                )));
+            }
+            if uses[position] <= 1 {
+                continue;
+            }
+            if self.can_give_another_value(arg)? {
+                return Err(LimboError::NotSupported(format!(
+                    "function {name} reads parameter {} more than once, and an argument \
+                     for it that can give a different value each time it is computed is \
+                     not supported",
+                    position + 1
+                )));
+            }
+            count_added_expressions(
+                &mut added,
+                (uses[position] - 1).saturating_mul(expression_count(arg)?),
+                name,
+            )?;
+        }
+        let substitutes: Vec<Cow<'_, ast::Expr>> =
+            args.iter().map(|arg| Cow::Borrowed(&**arg)).collect();
+        substitute_arguments(&mut body, &substitutes)?;
+        Ok(Some(body))
+    }
+
+    /// Whether `arg`, an argument of a call of an SQL function, is a literal
+    /// or a parameter of the calling statement.
+    fn is_literal_argument(&self, arg: &ast::Expr) -> bool {
+        match arg {
+            ast::Expr::Literal(_) | ast::Expr::Parameter(_) => true,
+            ast::Expr::Unary(
+                ast::UnaryOperator::Negative | ast::UnaryOperator::Positive,
+                operand,
+            ) if matches!(**operand, ast::Expr::Literal(ast::Literal::Numeric(_))) => true,
+            // A dialect can write a literal of its SQL as another
+            // expression, such as a cast.
+            _ => self.dialect.is_constant_that_cannot_fail(arg),
+        }
+    }
+
+    fn look_up_sql_function(
+        &self,
+        name: &str,
+        argument_count: usize,
+        argument_types: Option<&dyn Fn() -> Vec<crate::dialect::OperandType>>,
+        usage_role: Option<RoleId>,
+    ) -> Result<SqlFunctionLookup> {
+        // A name with the wrong number of arguments for a built-in function
+        // is still that function's name.
+        if !matches!(
+            self.dialect.resolve_function(name, argument_count),
+            Ok(None)
+        ) {
+            return Ok(SqlFunctionLookup::None);
+        }
+        let lookup = self.dialect.resolve_sql_function(
             &self.function_scope(usage_role),
             name,
             argument_count,
+            argument_types,
         )?;
-        if let Some(function) = &function {
+        if let SqlFunctionLookup::Found(function) = &lookup {
             crate::turso_assert!(
                 !expr_contains_subquery(&function.body),
                 "the body of an SQL function has a subquery"
             );
         }
-        Ok(function)
+        Ok(lookup)
     }
 
     /// What the dialect looks its own functions up in, for a call that needs
