@@ -4,7 +4,7 @@ use turso_core::{ast, walk_expr_mut, Result, WalkControl};
 use turso_pg_typing::resolve::{
     CastRow as ResolverCastRow, Catalog as ResolverCatalog, ProcRow, TypeRow,
 };
-use turso_pg_typing::{Builtins, CastRow, Catalog, Error, FunctionRow, OperatorRow};
+use turso_pg_typing::{Builtins, CastRow, Catalog, Error, FunctionRow, OperatorRow, Rejection};
 
 use crate::catalog::TypingMode;
 use crate::resolve::PgCatalog;
@@ -28,6 +28,7 @@ pub(crate) fn type_expr(
             *expr = typed;
             return Ok(());
         }
+        Err(Error::Rejected(rejection)) => return Err(rejected(rejection)),
         Err(Error::Unsupported(reason)) if typing == TypingMode::Strict => {
             return Err(crate::error::not_supported(format_args!(
                 "an expression that the PostgreSQL typer can't type ({reason:?})"
@@ -47,10 +48,21 @@ pub(crate) fn type_expr(
                 *node = typed;
                 Ok(WalkControl::SkipChildren)
             }
+            Err(Error::Rejected(rejection)) => Err(rejected(rejection)),
             _ => Ok(WalkControl::Continue),
         }
     })?;
     Ok(())
+}
+
+/// The error that PostgreSQL raises while it analyzes the expression.
+fn rejected(rejection: Rejection) -> turso_core::LimboError {
+    match rejection.hint {
+        Some(hint) => {
+            crate::error::sqlstate_error_with_hint(rejection.sqlstate, rejection.message, hint)
+        }
+        None => crate::error::sqlstate_error(rejection.sqlstate, rejection.message, None),
+    }
 }
 
 /// The type that a column declared as `name` has: the built-in type that

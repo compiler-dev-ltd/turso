@@ -62,3 +62,12 @@ pub struct CastRow {
     /// runs on assignment, `e` for one that runs only when written.
     pub context: char,
 }
+
+/// An error that PostgreSQL raises while it analyzes an expression, such as a
+/// call of a function that no row of pg_proc takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rejection {
+    pub sqlstate: &'static str,
+    pub message: String,
+    pub hint: Option<String>,
+}
