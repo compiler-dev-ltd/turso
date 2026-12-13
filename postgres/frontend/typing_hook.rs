@@ -4,7 +4,7 @@ use turso_core::{ast, walk_expr_mut, Result, WalkControl};
 use turso_pg_typing::resolve::{
     CastRow as ResolverCastRow, Catalog as ResolverCatalog, ProcRow, TypeRow,
 };
-use turso_pg_typing::{Builtins, CastRow, Catalog, FunctionRow, OperatorRow};
+use turso_pg_typing::{Builtins, CastRow, Catalog, Error, FunctionRow, OperatorRow};
 
 use crate::catalog::TypingMode;
 use crate::resolve::PgCatalog;
@@ -28,12 +28,12 @@ pub(crate) fn type_expr(
             *expr = typed;
             return Ok(());
         }
-        Err(reason) if typing == TypingMode::Strict => {
+        Err(Error::Unsupported(reason)) if typing == TypingMode::Strict => {
             return Err(crate::error::not_supported(format_args!(
                 "an expression that the PostgreSQL typer can't type ({reason:?})"
             )));
         }
-        Err(_) => {}
+        Err(Error::Unsupported(_)) => {}
     }
     // FIXME(pg-catalog): the parts that the typer can't type fall back to the
     // hand-written rules (read_literal_operands, check_custom_types,
