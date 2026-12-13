@@ -36,7 +36,7 @@ jobs:
       with:
         prefix-key: v1-rust
         cache-on-failure: true
-        save-if: ${{ github.ref == 'refs/heads/main' && matrix.suite == 'nextest' }}
+        save-if: ${{ matrix.suite == 'nextest' }}
     - name: Install cargo-nextest
       uses: taiki-e/install-action@nextest
     - name: Install cargo-llvm-cov
