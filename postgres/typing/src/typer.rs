@@ -1,6 +1,7 @@
 use turso_ast::{self as ast, DialectType, FunctionId, TypeId, TypeMod, TypingContext};
 
 use crate::catalog::{Catalog, Rejection};
+use crate::resolve::{self, ArgType, Resolution, ResolveError};
 
 /// Why the typer didn't type an expression: it lacks a PostgreSQL rule. It
 /// never means PostgreSQL rejects the expression.
@@ -26,6 +27,9 @@ pub enum Unsupported {
     Cast,
     /// The engine can't run the function PostgreSQL picked.
     NotImplemented,
+    /// A call of a function. The typer checks that a row of pg_proc takes the
+    /// arguments, and the engine runs the call by its name.
+    Call,
 }
 
 /// Why the typer gave no type to an expression.
@@ -147,6 +151,22 @@ impl Typer<'_> {
                 let operand = self.typed(operand)?;
                 self.cast(operand, target)
             }
+            ast::Expr::FunctionCall {
+                name,
+                distinctness: None,
+                args,
+                order_by,
+                within_group,
+                filter_over,
+                ..
+            } if order_by.is_empty()
+                && within_group.is_empty()
+                && filter_over.filter_clause.is_none()
+                && filter_over.over_clause.is_none() =>
+            {
+                self.function_call(name.as_str(), args)?;
+                Err(Unsupported::Call.into())
+            }
             ast::Expr::Literal(literal) => Err(Unsupported::Node(literal.into()).into()),
             _ => Err(Unsupported::Node(expr.into()).into()),
         }
@@ -194,6 +214,69 @@ impl Typer<'_> {
             self.context,
         )?;
         Ok((expr, target))
+    }
+
+    /// Fails with the error of PostgreSQL when `name` is a function of pg_proc
+    /// and no row of it takes `args` (ParseFuncOrColumn in parse_func.c). A
+    /// name that pg_proc lacks is not a call that the typer can judge: the
+    /// engine has functions that PostgreSQL does not, and PostgreSQL reads
+    /// some names, such as `coalesce`, as nodes of their own. An argument
+    /// that the typer cannot type leaves the call unjudged too.
+    fn function_call(&self, name: &str, args: &[Box<ast::Expr>]) -> Result<(), Error> {
+        if !name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        {
+            return Ok(());
+        }
+        let resolver: &dyn resolve::Catalog = self.catalog;
+        if resolver.pg_proc(name).is_empty() {
+            return Ok(());
+        }
+        let mut types = Vec::with_capacity(args.len());
+        for arg in args {
+            types.push(self.argument_type(arg)?);
+        }
+        match resolve::resolve_function(resolver, name, &types) {
+            Resolution::Error(error) => Err(Error::Rejected(rejection(&error))),
+            Resolution::Resolved(_) | Resolution::Unsupported(_) => Ok(()),
+        }
+    }
+
+    /// The type of an argument of a function, as parse analysis gives it to
+    /// the call, and no more: the argument keeps its node. A string literal
+    /// has no type yet, and a cast is a value of the type of the cast
+    /// (coerce_type in parse_coerce.c), whether or not the engine runs the
+    /// function of its pg_cast row.
+    fn argument_type(&self, arg: &ast::Expr) -> Result<ArgType, Error> {
+        match arg {
+            ast::Expr::Parenthesized(items) if items.len() == 1 => self.argument_type(&items[0]),
+            ast::Expr::Literal(ast::Literal::String(_) | ast::Literal::Null) => {
+                Ok(ArgType::Unknown)
+            }
+            ast::Expr::Literal(ast::Literal::True | ast::Literal::False) => {
+                Ok(ArgType::Known(i64::from(self.builtin("bool")?.id.0)))
+            }
+            ast::Expr::Cast {
+                expr: operand,
+                type_name: Some(type_name),
+            } => {
+                let target = self.named_type(type_name)?;
+                match self.argument_type(operand)? {
+                    ArgType::Unknown => Ok(ArgType::Known(i64::from(target.id.0))),
+                    ArgType::Known(source)
+                        if source == i64::from(target.id.0)
+                            || u32::try_from(source).is_ok_and(|source| {
+                                self.catalog.cast(source, target.id.0).is_some()
+                            }) =>
+                    {
+                        Ok(ArgType::Known(i64::from(target.id.0)))
+                    }
+                    ArgType::Known(_) => Err(Unsupported::Cast.into()),
+                }
+            }
+            arg => Ok(ArgType::Known(i64::from(self.typed(arg)?.1.id.0))),
+        }
     }
 
     /// The type that a written type name stands for, as the catalog finds it.
@@ -337,5 +420,14 @@ fn type_of_oid(oid: u32) -> DialectType {
     DialectType {
         id: TypeId(oid),
         modifier: TypeMod::NONE,
+    }
+}
+
+/// The error that PostgreSQL raises when it finds no function, or more than one.
+fn rejection(error: &ResolveError) -> Rejection {
+    Rejection {
+        sqlstate: error.sqlstate(),
+        message: error.message().to_string(),
+        hint: error.hint().map(str::to_string),
     }
 }
