@@ -57,6 +57,8 @@ jobs:
         & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install sqlite3:x64-windows-static-md
 
         '
+    - name: Install libclang (missing on compiler.dev image)
+      run: sudo apt-get update -y && sudo apt-get install -y clang libclang-dev
     - name: Build
       run: cargo build --verbose --locked --all-features
     - name: Test (nextest with coverage)
