@@ -1,0 +1,48 @@
+# GREATEST and LEAST are expressions, not aggregates, whatever the number of
+# arguments. The expected rows are PostgreSQL 18's.
+
+@database :memory:
+
+test greatest-of-one-argument-keeps-every-row {
+    CREATE TABLE t (a int4);
+    INSERT INTO t VALUES (1), (3), (2);
+    SELECT greatest(a) FROM t ORDER BY a;
+}
+expect {
+    1
+    2
+    3
+}
+
+test least-of-one-argument-keeps-every-row {
+    CREATE TABLE t (a int4);
+    INSERT INTO t VALUES (1), (3), (2);
+    SELECT least(a) FROM t ORDER BY a;
+}
+expect {
+    1
+    2
+    3
+}
+
+test greatest-and-least-of-several-arguments {
+    CREATE TABLE t (a int4, b int4);
+    INSERT INTO t VALUES (1, 5), (4, 2);
+    SELECT greatest(a, b, 3), least(a, b, 3) FROM t ORDER BY a;
+}
+expect {
+    5|1
+    4|2
+}
+
+# The engine runs max(a, b) as its SQLite function. PostgreSQL has no such
+# function.
+@compat-gap "function:max"
+test max-of-several-arguments-is-not-a-function {
+    SELECT max(1, 2);
+}
+@sqlstate 42883
+expect error {}
+expect @tursopg {
+    2
+}

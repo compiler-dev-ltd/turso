@@ -374,6 +374,17 @@ impl Dialect for PostgresDialect {
     }
 
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
+        // GREATEST and LEAST are the nodes MinMaxExpr in PostgreSQL, which the
+        // translator writes as calls of `greatest` and `least`. The engine
+        // runs them as its scalar max and min, which order the values of a
+        // registered type as the type orders them.
+        if arg_count > 0 {
+            match name.to_ascii_lowercase().as_str() {
+                "greatest" => return Ok(Some(Func::Scalar(ScalarFunc::Max))),
+                "least" => return Ok(Some(Func::Scalar(ScalarFunc::Min))),
+                _ => {}
+            }
+        }
         // FIXME(pg-proc-only): Do not use this. The last line of this function
         // runs a SQLite function for any name that no row of `PROCS` has, on the
         // stored form of the arguments, which has another meaning in

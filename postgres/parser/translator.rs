@@ -4321,8 +4321,8 @@ impl PostgreSQLTranslator {
     ) -> Result<ast::Expr, ParseError> {
         use pg_query::protobuf::MinMaxOp;
         let func_name = match MinMaxOp::try_from(minmax.op) {
-            Ok(MinMaxOp::IsGreatest) => "MAX",
-            Ok(MinMaxOp::IsLeast) => "MIN",
+            Ok(MinMaxOp::IsGreatest) => "greatest",
+            Ok(MinMaxOp::IsLeast) => "least",
             _ => return Err(ParseError::internal_error("MinMaxExpr: unsupported op")),
         };
         let args = minmax
@@ -14544,18 +14544,18 @@ mod tests {
                 assert_eq!(columns.len(), 2);
                 if let ast::ResultColumn::Expr(expr, _) = &columns[0] {
                     if let ast::Expr::FunctionCall { name, args, .. } = &**expr {
-                        assert_eq!(name.as_str(), "MAX");
+                        assert_eq!(name.as_str(), "greatest");
                         assert_eq!(args.len(), 3);
                     } else {
-                        panic!("Expected MAX function call");
+                        panic!("Expected greatest function call");
                     }
                 }
                 if let ast::ResultColumn::Expr(expr, _) = &columns[1] {
                     if let ast::Expr::FunctionCall { name, args, .. } = &**expr {
-                        assert_eq!(name.as_str(), "MIN");
+                        assert_eq!(name.as_str(), "least");
                         assert_eq!(args.len(), 2);
                     } else {
-                        panic!("Expected MIN function call");
+                        panic!("Expected least function call");
                     }
                 }
             }
