@@ -110,6 +110,7 @@ impl Catalog for PgCatalog {
                     .iter()
                     .map(|proc| ProcRow {
                         oid: i64::from(proc.row.oid),
+                        namespace: i64::from(proc.row.pronamespace),
                         kind: proc.row.prokind,
                         arg_types: &proc.arg_types,
                         result: i64::from(proc.row.prorettype),
@@ -119,6 +120,10 @@ impl Catalog for PgCatalog {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    fn search_path(&self) -> Vec<i64> {
+        vec![i64::from(turso_pg_catalog::PG_CATALOG_NAMESPACE)]
     }
 
     fn format_type_name(&self, oid: i64) -> String {

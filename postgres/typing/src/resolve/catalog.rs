@@ -36,6 +36,11 @@ pub trait Catalog {
 
     fn pg_proc(&self, name: &str) -> Vec<ProcRow<'_>>;
 
+    /// The oids of the namespaces that a name without a schema is looked up
+    /// in, first to last (`activeSearchPath`). PostgreSQL puts `pg_catalog`
+    /// first when the search path does not name it.
+    fn search_path(&self) -> Vec<i64>;
+
     /// The name that PostgreSQL's `format_type` gives the type.
     fn format_type_name(&self, oid: i64) -> String;
 }
@@ -80,6 +85,8 @@ pub enum CastMethod {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcRow<'a> {
     pub oid: i64,
+    /// `pronamespace`.
+    pub namespace: i64,
     /// `f` for a function, `a` for an aggregate.
     pub kind: char,
     pub arg_types: &'a [i64],

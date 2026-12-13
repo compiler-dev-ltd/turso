@@ -7,6 +7,7 @@ mod coerce;
 mod error;
 mod function;
 
+pub use candidates::FunctionName;
 pub use catalog::{
     get_element_type, CastMethod, CastRow, Catalog, ProcRow, TypeKind, TypeRow, ANYARRAYOID,
     ANYENUMOID, INVALID_OID,
@@ -75,17 +76,21 @@ pub enum Reason {
 
 /// What the result type of the call is: the type of the row that PostgreSQL
 /// picks, or the argument that decides it.
-pub fn resolve_call_result(
+pub fn resolve_call_result<'a>(
     catalog: &dyn Catalog,
-    name: &str,
+    name: impl Into<FunctionName<'a>>,
     arguments: &[ArgType],
 ) -> Option<CallResult> {
-    function::call_result(catalog, name, arguments)
+    function::call_result(catalog, name.into(), arguments)
 }
 
 /// Chooses the function that PostgreSQL runs for `name(arguments)`.
-pub fn resolve_function(catalog: &dyn Catalog, name: &str, arguments: &[ArgType]) -> Resolution {
-    match function::parse_func_or_column(catalog, name, arguments) {
+pub fn resolve_function<'a>(
+    catalog: &dyn Catalog,
+    name: impl Into<FunctionName<'a>>,
+    arguments: &[ArgType],
+) -> Resolution {
+    match function::parse_func_or_column(catalog, name.into(), arguments) {
         Ok(Ok(call)) => Resolution::Resolved(call),
         Ok(Err(error)) => Resolution::Error(error),
         Err(reason) => Resolution::Unsupported(reason),
