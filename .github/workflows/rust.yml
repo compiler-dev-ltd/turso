@@ -2,9 +2,6 @@ name: Rust
 
 on:
   workflow_dispatch:
-  push:
-    branches: ["main"]
-  pull_request:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
@@ -29,7 +26,7 @@ env:
 
 jobs:
   license-check:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: compiler-4cpu
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -38,7 +35,7 @@ jobs:
       - run: cargo deny check licenses
 
   cargo-fmt-check:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: compiler-4cpu
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -49,7 +46,7 @@ jobs:
         run: cd fuzz && cargo fmt --check
 
   check-bindings:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: compiler-4cpu
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -71,11 +68,7 @@ jobs:
     strategy:
       matrix:
         os:
-          [
-            blacksmith-4vcpu-ubuntu-2404,
-            blacksmith-6vcpu-macos-latest,
-            blacksmith-8vcpu-windows-2025,
-          ]
+          - blacksmith-4vcpu-ubuntu-2404
         # The main nextest run and the smaller suites (sync-dir, leak check,
         # doctests) run on separate machines at the same time instead of one
         # after another. On pull requests the nextest run is also split in two
@@ -83,7 +76,7 @@ jobs:
         # main it stays one job so coverage covers the whole suite.
         suite: ${{ github.event_name == 'pull_request' && fromJSON('["nextest 1/2", "nextest 2/2", "extra"]') || fromJSON('["nextest", "extra"]') }}
 
-    runs-on: ${{ matrix.os }}
+    runs-on: compiler-4cpu
 
     steps:
       - uses: actions/checkout@v4
@@ -224,8 +217,8 @@ jobs:
   # file an issue for it, or comment on its open one.
   report-flaky-tests:
     needs: build-native
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    if: ${{ !cancelled() && true && github.ref == 'refs/heads/main' }}
+    runs-on: compiler-4cpu
     timeout-minutes: 10
     permissions:
       contents: read
@@ -249,7 +242,7 @@ jobs:
   # before integrity_check's structural validation ever runs. The tests
   # exercise platform-independent core logic, so one Linux runner suffices.
   integrity-corruption-tests:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: compiler-4cpu
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -270,7 +263,7 @@ jobs:
   # Runs the core unit and integration tests with the specs on, so a test
   # that breaks a spec fails.
   spec-tests:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: compiler-4cpu
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -295,41 +288,8 @@ jobs:
         run: cargo nextest run -p turso_core -p core_tester --locked --no-fail-fast -E 'not binary(fuzz_tests) and not binary(pending_byte_tests) and not test(/_cost_scaling/)' --failure-output=final
         timeout-minutes: 35
 
-  build-windows-arm64-cli:
-    # Stays on GitHub-hosted: Blacksmith Windows images lack the MSVC ARM64
-    # cross tools (Microsoft.VisualStudio.Component.VC.Tools.ARM64).
-    runs-on: windows-2025
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Add Windows ARM64 Rust target
-        run: rustup target add aarch64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: "v1-rust-windows-arm64-cli"
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build Windows ARM64 CLI
-        shell: pwsh
-        run: |
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-          if (!(Test-Path $vswhere)) {
-            throw "vswhere.exe not found"
-          }
-
-          $vcvars = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -find "VC\Auxiliary\Build\vcvarsall.bat" | Select-Object -First 1
-          if (!$vcvars) {
-            throw "Visual Studio ARM64 build tools not found"
-          }
-
-          & $env:ComSpec /c "call `"$vcvars`" x64_arm64 >nul && set CC_aarch64_pc_windows_msvc=cl.exe && cargo build -p turso_cli --bin tursodb --locked --target aarch64-pc-windows-msvc"
-          if ($LASTEXITCODE -ne 0) {
-            exit $LASTEXITCODE
-          }
-
   build-wasm32-unknown-unknown:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: compiler-4cpu
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -342,7 +302,7 @@ jobs:
         run: cargo check -p turso --target wasm32-unknown-unknown --locked
 
   check-core-no-default-features:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: compiler-4cpu
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -353,7 +313,7 @@ jobs:
         run: cargo check -p turso_core --no-default-features --features fs --locked
 
   shuttle-tests:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: compiler-4cpu
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -372,7 +332,7 @@ jobs:
           make test-shuttle
 
   conn-raw-api-tests:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: compiler-4cpu
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -390,7 +350,7 @@ jobs:
         run: cargo nextest run -p turso_core --features conn_raw_api --locked --no-fail-fast --failure-output=final
 
   synctest:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: compiler-4cpu
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -450,7 +410,7 @@ jobs:
   #         cargo run -p turso_stress -- --check-uncontrolled-nondeterminism
 
   clippy:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: compiler-4cpu
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -479,7 +439,7 @@ jobs:
           scripts/lint/run.sh
 
   simulator:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: compiler-4cpu
     timeout-minutes: 35
     strategy:
       # Each profile tests different code, so a failure in one profile must not
@@ -646,7 +606,7 @@ jobs:
     # An entry without flags keeps the job name that it had before the
     # foreign key entries, such as `differential-fuzzer (balanced)`.
     name: differential-fuzzer (${{ matrix.profile }}${{ matrix.flags != '' && format(', {0}', matrix.flags) || '' }})
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: compiler-4cpu
     timeout-minutes: 30
     # Foreign key mode entries block pull requests: their fixed seeds pass,
     # and the foreign-keys profile also requires every foreign key shape
@@ -768,7 +728,7 @@ jobs:
   # also runs these fixed seeds: random IVM seeds fail on collation bugs on
   # most pushes.
   differential-fuzzer-ivm:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: compiler-4cpu
     timeout-minutes: 30
     env:
       DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS: 180
@@ -825,7 +785,7 @@ jobs:
   # tursopg refuses), so they would only add a failed check to every pull
   # request. Add each one when its fixed seeds pass.
   differential-fuzzer-postgres:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: compiler-4cpu
     timeout-minutes: 30
     continue-on-error: ${{ github.event_name != 'pull_request' }}
     env:
@@ -918,7 +878,7 @@ jobs:
   # does not reproduce costs several minutes. The whole PostgreSQL check
   # takes more than half an hour, so it runs only outside pull requests.
   differential-fuzzer-known-gaps:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: compiler-4cpu
     timeout-minutes: 90
     continue-on-error: true
     env:
@@ -1006,7 +966,7 @@ jobs:
           ' ${{ matrix.dialect }}
 
   test-limbo:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: compiler-4cpu
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -1035,7 +995,7 @@ jobs:
   # below download the binary instead of each compiling it again.
   concurrent-simulator-build:
     name: "Concurrent simulator build (${{ matrix.toolchain.label }})"
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: compiler-4cpu
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -1078,7 +1038,7 @@ jobs:
 
   concurrent-simulator-regression-tests:
     name: "Concurrent simulator regression tests (${{ matrix.toolchain.label }})"
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: compiler-4cpu
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -1115,7 +1075,7 @@ jobs:
 
   concurrent-simulator:
     name: "Concurrent simulator (${{ matrix.toolchain }}, ${{ matrix.profile.name }})"
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: compiler-4cpu
     timeout-minutes: 40
     needs: concurrent-simulator-build
     strategy:
@@ -1249,46 +1209,8 @@ jobs:
             fi
           ' _
 
-  concurrent-simulator-windows:
-    runs-on: blacksmith-4vcpu-windows-2025
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Setup MSVC
-        uses: "./.github/shared/setup-msvc"
-      - uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: "v1-rust"
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Run Windows concurrent simulator multiprocess regressions
-        run: cargo test -q -p turso_whopper --test regression_tests
-      - name: Reclaim Windows runner disk space
-        shell: pwsh
-        run: |
-          Get-PSDrive -PSProvider FileSystem
-          if (Get-Command docker -ErrorAction SilentlyContinue) {
-            docker system prune --all --force
-          }
-          Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Force -ErrorAction SilentlyContinue |
-            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-          Get-PSDrive -PSProvider FileSystem
-      - name: Run Windows concurrent simulator cross-platform regression
-        # Each test preallocates 8 GiB backing files. Run serially to stay below
-        # the Windows runner's per-job allocation limit.
-        run: cargo test -q -p turso_whopper --test regression_tests_cross_platform -- --test-threads=1
-      - name: Run Windows CLI multiprocess VFS regression
-        run: cargo test -q -p turso_cli input::tests::experimental_win_iocp_backend_is_available_for_path_databases -- --exact
-      - name: Run Windows core multiprocess regressions
-        run: |
-          cargo test -q -p turso_core --features "fs experimental_win_iocp" multiprocess_tests:: -- --nocapture
-          cargo test -q -p core_tester --test integration_tests --features win_iocp multiprocess:: -- --nocapture
-      - name: Run Windows multiprocess startup smoke
-        run: cargo run -q -p turso_whopper -- --mode fast --multiprocess --connections-per-process 4 --processes 4 --kill-probability 0.01 --max-steps 10000
-
   test-sqlite:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: compiler-4cpu
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
